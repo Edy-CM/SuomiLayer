@@ -7,6 +7,7 @@ use crate::config::Config;
 use crate::dict::Entry;
 use base64::Engine;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -90,6 +91,34 @@ fn invoke(config: &Config, action: &str, params: Value) -> Result<Value> {
         Some(Value::String(err)) => Err(err.clone()),
         _ => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
     }
+}
+
+/// Words that already have a card, in lower case.
+#[derive(Debug, Default)]
+pub struct Known {
+    /// Dictionary forms, e.g. "talo".
+    pub lemmas: HashSet<String>,
+    /// The forms seen on screen, e.g. "talossa".
+    pub words: HashSet<String>,
+}
+
+/// Reads which words are in the deck. Never changes anything in Anki.
+pub fn known_words(config: &Config) -> Result<Known> {
+    let query = format!(
+        "\"deck:{}\" \"note:{}\"",
+        config.anki_deck, config.anki_model
+    );
+    let notes = invoke(config, "notesInfo", json!({ "query": query }))?;
+    let mut known = Known::default();
+    for note in notes.as_array().into_iter().flatten() {
+        let field = |name: &str| {
+            let html = note["fields"][name]["value"].as_str().unwrap_or("");
+            crate::dict::strip_html(html).to_lowercase()
+        };
+        known.lemmas.insert(field("Lemma"));
+        known.words.insert(field("Word"));
+    }
+    Ok(known)
 }
 
 /// Creates the deck and the note type the first time they're needed.
@@ -389,8 +418,11 @@ mod tests {
             };
             add_card(&config, &entry, Some(&example), Some("House"), Some(&audio))
         };
+        assert!(!known_words(&config).unwrap().lemmas.contains("talo"));
         assert_eq!(add(), Ok(Added::New));
         assert_eq!(add(), Ok(Added::AlreadyInDeck));
+        let known = known_words(&config).unwrap();
+        assert!(known.lemmas.contains("talo") && known.words.contains("talossa"));
     }
 
     #[test]

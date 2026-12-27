@@ -13,7 +13,7 @@ Learn Finnish from whatever is on your screen: Minecraft, a browser, any game.
    "Harri", 63 MB, downloaded on first use).
 5. **＋ Anki** adds a card: the word on the front; its translation,
    pronunciation, dictionary meanings and the translated example sentence on
-   the back.
+   the back. Words that already have a card are marked green.
 
 **Käännä · Translate** translates the whole text into English. You can also
 type a sentence into the search box. This runs offline with the

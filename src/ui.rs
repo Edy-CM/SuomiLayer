@@ -1,6 +1,6 @@
 //! The overlay panel: recognised words, word details, audio and Anki buttons.
 
-use crate::anki::{self, Added};
+use crate::anki::{self, Added, Known};
 use crate::audio::{self, Audio};
 use crate::capture;
 use crate::config::Config;
@@ -35,6 +35,9 @@ window.selector { background: black; }
   background: rgba(22, 24, 32, 0.93); color: #e8e8ee; border-radius: 999px;
   padding: 9px 20px; font-size: 14px; border: 1px solid rgba(255,255,255,0.12);
 }
+.word.known { background: rgba(63,143,90,0.35); }
+.word.known:hover { background: rgba(63,143,90,0.6); }
+.word.selected.known { background: #4b6fd6; }
 .word.unsure { border-bottom: 2px dotted #e0b060; }
 .status { font-size: 12px; color: #a0a4b8; }
 .status.error { color: #ff8f8f; }
@@ -69,6 +72,8 @@ struct State {
     lookups: HashMap<String, Option<Entry>>,
     audio: HashMap<String, Audio>,
     word_buttons: Vec<(String, Button)>,
+    /// Words that already have an Anki card, as of the last check.
+    known: Known,
     /// Saved top-left corner of the panel; None = default top-right.
     pos: Option<(i32, i32)>,
     /// While dragging: where the pointer grabbed the panel, relative to the
@@ -94,6 +99,8 @@ pub struct Overlay {
     play: Button,
     anki: Button,
     scroller: ScrolledWindow,
+    /// A card is being added right now.
+    adding: Cell<bool>,
     /// The area picker is open.
     selecting: Cell<bool>,
     state: RefCell<State>,
@@ -297,6 +304,7 @@ impl Overlay {
             play,
             anki,
             scroller,
+            adding: Cell::new(false),
             selecting: Cell::new(false),
             state: RefCell::new(State {
                 pos: saved_pos,
@@ -651,6 +659,8 @@ impl Overlay {
         state.lines = lines;
         state.translations.clear();
         state.word_buttons = buttons;
+        drop(state);
+        self.refresh_known();
     }
 
     // ---- translation ------------------------------------------------------
@@ -786,7 +796,7 @@ impl Overlay {
         });
     }
 
-    fn show_entry(&self, word: &str, entry: Option<Entry>) {
+    fn show_entry(self: &Rc<Self>, word: &str, entry: Option<Entry>) {
         let esc = |s: &str| glib::markup_escape_text(s).to_string();
         self.detail.set_visible(true);
         self.play.set_sensitive(true);
@@ -801,6 +811,7 @@ impl Overlay {
             // Ready to be corrected.
             self.search.set_text(word);
             self.anki.set_sensitive(false);
+            self.anki.set_label("＋ Anki");
             self.set_status("No Finnish entry found.", true);
             return;
         };
@@ -845,10 +856,10 @@ impl Overlay {
             markup = "<i>No definitions found.</i>".into();
         }
         self.meaning.set_markup(markup.trim_end());
-        self.anki.set_sensitive(true);
-        self.anki.set_label("＋ Anki");
         self.set_status("", false);
         self.state.borrow_mut().entry = Some(e);
+        self.show_known();
+        self.refresh_known();
     }
 
     // ---- audio --------------------------------------------------------------
@@ -906,6 +917,47 @@ impl Overlay {
 
     // ---- Anki ---------------------------------------------------------------
 
+    /// Asks Anki which words already have a card, then marks them. It asks
+    /// every time because cards can be added or deleted in Anki itself.
+    fn refresh_known(self: &Rc<Self>) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let config = this.config.clone();
+            // Anki may simply not be open; that only matters when adding.
+            if let Ok(known) = background(move || anki::known_words(&config)).await {
+                this.state.borrow_mut().known = known;
+                this.show_known();
+            }
+        });
+    }
+
+    /// Marks known words on the panel and sets the Anki button to match.
+    fn show_known(&self) {
+        let state = self.state.borrow();
+        for (word, button) in &state.word_buttons {
+            let lower = word.to_lowercase();
+            // Another form of a known word counts once it has been looked up.
+            let lemma = state.lookups.get(word).and_then(|e| e.as_ref());
+            let known = state.known.words.contains(&lower)
+                || state.known.lemmas.contains(&lower)
+                || lemma.is_some_and(|e| state.known.lemmas.contains(&e.lemma.to_lowercase()));
+            if known {
+                button.add_css_class("known");
+            } else {
+                button.remove_css_class("known");
+            }
+        }
+        // While a card is being added, its own code controls the button.
+        if let Some(entry) = &state.entry
+            && !self.adding.get()
+        {
+            let known = state.known.lemmas.contains(&entry.lemma.to_lowercase());
+            self.anki.set_sensitive(!known);
+            self.anki
+                .set_label(if known { "✓ Jo Ankissa" } else { "＋ Anki" });
+        }
+    }
+
     fn add_to_anki(self: &Rc<Self>) {
         let Some(entry) = self.state.borrow().entry.clone() else {
             return;
@@ -945,6 +997,7 @@ impl Overlay {
         };
         let this = self.clone();
         glib::spawn_future_local(async move {
+            this.adding.set(true);
             this.anki.set_sensitive(false);
             this.set_status("Lisätään Ankiin…", false);
             let audio = this.current_audio().await.ok();
@@ -968,36 +1021,38 @@ impl Overlay {
             }
 
             let config = this.config.clone();
+            let added = entry.clone();
             let result = background(move || {
                 anki::add_card(
                     &config,
-                    &entry,
+                    &added,
                     example.as_ref(),
                     machine.as_deref(),
                     audio.as_ref(),
                 )
             })
             .await;
-            match result {
-                Ok(Added::New) => {
-                    this.anki.set_label("✓ Lisätty");
-                    let deck = &this.config.anki_deck;
-                    match problem {
-                        None => this.set_status(&format!("Added to deck “{deck}”."), false),
-                        Some(e) => this.set_status(
-                            &format!("Added to deck “{deck}”, but not fully translated: {e}"),
-                            true,
-                        ),
-                    }
+            this.adding.set(false);
+            if result.is_ok() {
+                let known = &mut this.state.borrow_mut().known;
+                known.lemmas.insert(entry.lemma.to_lowercase());
+                known.words.insert(entry.word.to_lowercase());
+            }
+            // Another word may be open by now, so the button follows that one.
+            this.show_known();
+            let (lemma, deck) = (&entry.lemma, &this.config.anki_deck);
+            match (result, problem) {
+                (Ok(Added::New), None) => {
+                    this.set_status(&format!("Added “{lemma}” to deck “{deck}”."), false)
                 }
-                Ok(Added::AlreadyInDeck) => {
-                    this.anki.set_label("✓ Jo Ankissa");
-                    this.set_status("This word is already in your deck.", false);
+                (Ok(Added::New), Some(e)) => this.set_status(
+                    &format!("Added “{lemma}” to “{deck}”, but not fully translated: {e}"),
+                    true,
+                ),
+                (Ok(Added::AlreadyInDeck), _) => {
+                    this.set_status(&format!("“{lemma}” is already in your deck."), false)
                 }
-                Err(e) => {
-                    this.anki.set_sensitive(true);
-                    this.set_status(&e, true);
-                }
+                (Err(e), _) => this.set_status(&e, true),
             }
         });
     }
