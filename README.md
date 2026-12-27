@@ -9,7 +9,8 @@ Learn Finnish from whatever is on your screen: Minecraft, a browser, any game.
 3. Click a word: you get its base form (*talossa* → *talo*), grammar
    (*inessive singular*), IPA, meanings and examples from Wiktionary.
 4. **▶ Kuuntele** plays a native recording if Wiktionary has one, otherwise
-   a synthetic Finnish voice (espeak-ng).
+   an offline neural Finnish voice ([Piper](https://huggingface.co/rhasspy/piper-voices)'s
+   "Harri", 63 MB, downloaded on first use).
 5. **＋ Anki** adds a card: the word on the front; its translation,
    pronunciation, dictionary meanings and the translated example sentence on
    the back.
@@ -80,7 +81,8 @@ ocr_scale = 3           # enlargement before OCR (game pixel fonts are detected)
 anki_deck = "Suomi"
 anki_model = "Suomi Overlay"
 anki_url = "http://127.0.0.1:8765"
-tts_voice = "fi"
+neural_voice = true     # false = robotic espeak-ng voice, no download
+tts_voice = "fi"        # espeak-ng voice, used as the fallback
 ```
 
 Lookups are cached in `~/.cache/finnish-overlay/`.

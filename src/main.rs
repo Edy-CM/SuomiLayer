@@ -9,10 +9,12 @@ mod audio;
 mod capture;
 mod config;
 mod dict;
+mod models;
 mod selector;
 mod text;
 mod translate;
 mod ui;
+mod voice;
 
 use gtk4::prelude::*;
 use gtk4::{Application, gio, glib};

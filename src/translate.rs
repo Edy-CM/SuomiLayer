@@ -5,15 +5,13 @@
 //!
 //! Everything here blocks, so call it from a worker thread.
 
+use crate::models::{self, ModelFile};
 use rten::{Model, NodeId};
 use rten_tensor::NdTensor;
 use rten_tensor::prelude::*;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -26,8 +24,7 @@ const WORD_START: char = '▁';
 const SOURCE: &str =
     "https://huggingface.co/Xenova/opus-mt-fi-en/resolve/a623e4812687be788e3ab720c8a950ab64704793";
 
-/// (path in the repository, local name, size, SHA-256)
-const FILES: [(&str, &str, u64, &str); 3] = [
+const FILES: [ModelFile; 3] = [
     (
         "tokenizer.json",
         "tokenizer.json",
@@ -48,64 +45,6 @@ const FILES: [(&str, &str, u64, &str); 3] = [
     ),
 ];
 
-fn model_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(crate::config::cache_dir)
-        .join("finnish-overlay")
-        .join("opus-mt-fi-en")
-}
-
-/// Downloads the model files that are missing, reporting percent done.
-fn download_model(dir: &Path, progress: &dyn Fn(u64)) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .build()
-        .into();
-    let total: u64 = FILES.iter().map(|f| f.2).sum();
-    let mut done = 0;
-    for (remote, name, size, hash) in FILES {
-        let target = dir.join(name);
-        if target.exists() {
-            done += size;
-            continue;
-        }
-        let fail = |e: &dyn std::fmt::Display| format!("Downloading the translator failed: {e}");
-        let mut response = agent
-            .get(format!("{SOURCE}/{remote}"))
-            .call()
-            .map_err(|e| fail(&e))?;
-        let mut reader = response.body_mut().with_config().limit(size + 1).reader();
-        // Only a complete, verified file gets its final name.
-        let partial = dir.join(format!("{name}.part"));
-        let mut file = std::fs::File::create(&partial).map_err(|e| fail(&e))?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0; 256 * 1024];
-        loop {
-            let n = reader.read(&mut buffer).map_err(|e| fail(&e))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-            file.write_all(&buffer[..n]).map_err(|e| fail(&e))?;
-            done += n as u64;
-            progress(done * 100 / total);
-        }
-        let actual: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if actual != hash {
-            let _ = std::fs::remove_file(&partial);
-            return Err(fail(&"the file arrived damaged, please try again"));
-        }
-        std::fs::rename(&partial, &target).map_err(|e| fail(&e))?;
-    }
-    Ok(())
-}
-
 /// The loaded model, kept in memory after the first use.
 fn translator(progress: &dyn Fn(u64)) -> Result<Arc<Translator>> {
     static LOADED: Mutex<Option<Arc<Translator>>> = Mutex::new(None);
@@ -113,8 +52,7 @@ fn translator(progress: &dyn Fn(u64)) -> Result<Arc<Translator>> {
     if let Some(translator) = &*loaded {
         return Ok(translator.clone());
     }
-    let dir = model_dir();
-    download_model(&dir, progress)?;
+    let dir = models::fetch("opus-mt-fi-en", SOURCE, &FILES, progress)?;
     let translator = Arc::new(Translator::load(&dir)?);
     *loaded = Some(translator.clone());
     Ok(translator)

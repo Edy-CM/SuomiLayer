@@ -352,7 +352,7 @@ pub fn add_card(
             .chars()
             .map(|c| if c.is_alphanumeric() { c } else { '_' })
             .collect();
-        let kind = if audio.recorded { "rec" } else { "tts" };
+        let kind = if audio.recorded { "rec" } else { "voice" };
         note["audio"] = json!([{
             "data": base64::engine::general_purpose::STANDARD.encode(&audio.bytes),
             "filename": format!("finnish-overlay_{safe}_{kind}.{}", audio.ext),
@@ -381,7 +381,7 @@ mod tests {
             ..Config::default()
         };
         let entry = crate::dict::lookup("talossa").unwrap().expect("entry");
-        let audio = crate::audio::speak("talo", &config).unwrap();
+        let audio = crate::audio::speak("talo", &config, &|_| ()).unwrap();
         let add = || {
             let example = Example {
                 finnish: "Olet talossa.".into(),

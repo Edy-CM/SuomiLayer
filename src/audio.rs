@@ -1,10 +1,11 @@
-//! Pronunciation audio: Wiktionary recordings when they exist, otherwise
-//! espeak-ng speech (Finnish spelling is phonetic, so it sounds right).
+//! Pronunciation audio: Wiktionary recordings when they exist, otherwise the
+//! neural voice, with espeak-ng's robotic one as a last resort.
 //!
 //! Everything here blocks, so call it from a worker thread.
 
 use crate::config::{Config, cache_dir};
 use crate::dict::{self, Entry};
+use crate::voice;
 use std::process::{Command, Stdio};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -18,8 +19,25 @@ pub struct Audio {
     pub recorded: bool,
 }
 
-/// Speaks `text` with espeak-ng and returns WAV bytes.
-pub fn speak(text: &str, config: &Config) -> Result<Audio> {
+/// Speaks `text`. `progress` gets the percentage while the neural voice is
+/// being downloaded.
+pub fn speak(text: &str, config: &Config, progress: &dyn Fn(u64)) -> Result<Audio> {
+    if config.neural_voice {
+        match voice::speak(text, progress) {
+            Ok(bytes) => {
+                return Ok(Audio {
+                    bytes,
+                    ext: "wav".into(),
+                    recorded: false,
+                });
+            }
+            Err(e) => eprintln!("finnish-overlay: neural voice unavailable ({e}), using espeak-ng"),
+        }
+    }
+    speak_espeak(text, config)
+}
+
+fn speak_espeak(text: &str, config: &Config) -> Result<Audio> {
     let out = Command::new("espeak-ng")
         .args(["-v", &config.tts_voice, "-s", "135", "--stdout", text])
         .stderr(Stdio::piped())
@@ -42,7 +60,7 @@ pub fn speak(text: &str, config: &Config) -> Result<Audio> {
 }
 
 /// Pronunciation of the entry's base form.
-pub fn pronunciation(entry: &Entry, config: &Config) -> Result<Audio> {
+pub fn pronunciation(entry: &Entry, config: &Config, progress: &dyn Fn(u64)) -> Result<Audio> {
     if let Some(url) = dict::recording_url(&entry.lemma) {
         match dict::download(&url) {
             Ok(bytes) => {
@@ -56,7 +74,7 @@ pub fn pronunciation(entry: &Entry, config: &Config) -> Result<Audio> {
             Err(e) => eprintln!("finnish-overlay: recording unavailable ({e}), using speech"),
         }
     }
-    speak(&entry.lemma, config)
+    speak(&entry.lemma, config, progress)
 }
 
 /// Plays audio and waits until it finishes.

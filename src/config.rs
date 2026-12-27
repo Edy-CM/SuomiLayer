@@ -21,7 +21,10 @@ pub struct Config {
     pub anki_model: String,
     /// AnkiConnect address.
     pub anki_url: String,
-    /// espeak-ng voice used when Wiktionary has no recording.
+    /// Use the natural neural voice (63 MB download) for words without a
+    /// recording. If off, espeak-ng speaks.
+    pub neural_voice: bool,
+    /// espeak-ng voice used when the neural one is off or unavailable.
     pub tts_voice: String,
 }
 
@@ -34,6 +37,7 @@ impl Default for Config {
             anki_deck: "Suomi".into(),
             anki_model: "Suomi Overlay".into(),
             anki_url: "http://127.0.0.1:8765".into(),
+            neural_voice: true,
             tts_voice: "fi".into(),
         }
     }

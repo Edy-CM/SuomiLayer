@@ -701,25 +701,25 @@ impl Overlay {
 
     /// Translates each text, showing progress while the model downloads.
     async fn run_translator(self: &Rc<Self>, input: Vec<String>) -> Result<Vec<String>, String> {
+        let progress = self.download_progress("the translator (110 MB)");
+        background(move || translate::translate(&input, &progress)).await
+    }
+
+    /// A callback for worker threads that shows a download's percentage.
+    fn download_progress(self: &Rc<Self>, what: &'static str) -> impl Fn(u64) + Send + 'static {
         let (progress, updates) = async_channel::unbounded::<u64>();
         let this = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(percent) = updates.recv().await {
-                this.set_status(
-                    &format!("Downloading the translator (110 MB, only once)… {percent}%"),
-                    false,
-                );
+                this.set_status(&format!("Downloading {what}, only once… {percent}%"), false);
             }
         });
-        background(move || {
-            let last = Cell::new(u64::MAX);
-            translate::translate(&input, &|percent| {
-                if last.replace(percent) != percent {
-                    let _ = progress.try_send(percent);
-                }
-            })
-        })
-        .await
+        let last = Cell::new(u64::MAX);
+        move |percent| {
+            if last.replace(percent) != percent {
+                let _ = progress.try_send(percent);
+            }
+        }
     }
 
     fn show_translation(&self, pairs: Vec<(String, String)>) {
@@ -869,9 +869,10 @@ impl Overlay {
         }
         let cache_key = key.clone();
         let config = self.config.clone();
+        let progress = self.download_progress("the Finnish voice (63 MB)");
         let audio = background(move || match entry {
-            Some(e) => audio::pronunciation(&e, &config),
-            None => audio::speak(&key, &config),
+            Some(e) => audio::pronunciation(&e, &config, &progress),
+            None => audio::speak(&key, &config, &progress),
         })
         .await?;
         self.state
