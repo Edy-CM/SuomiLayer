@@ -296,29 +296,90 @@ pub fn recording_url(title: &str) -> Option<String> {
 
 // ---- Public API ------------------------------------------------------------
 
-/// The folder name changes when lookups improve, so old results are refetched.
-fn cache_file(word: &str) -> std::path::PathBuf {
-    let dir = cache_dir().join("lookups-2");
+/// Returns the result for `word` kept on disk in `folder`, or runs `fetch`
+/// and keeps what it returns. Rename the folder when results improve, so old
+/// ones are refetched.
+pub fn cached<T: Serialize + for<'de> Deserialize<'de>>(
+    folder: &str,
+    word: &str,
+    fetch: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let dir = cache_dir().join(folder);
     let _ = std::fs::create_dir_all(&dir);
-    dir.join(format!("{}.json", encode(word)))
+    let file = dir.join(format!("{}.json", encode(word)));
+    if let Some(cached) = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+    {
+        return Ok(cached);
+    }
+    let result = fetch()?;
+    if let Ok(json) = serde_json::to_vec(&result) {
+        let _ = std::fs::write(&file, json);
+    }
+    Ok(result)
 }
 
 /// Looks up a word as seen on screen. Returns `Ok(None)` if Wiktionary has
 /// no Finnish entry for it. Results are kept on disk, so repeated words
 /// don't touch the network.
 pub fn lookup(word: &str) -> Result<Option<Entry>> {
-    let file = cache_file(word);
-    if let Some(cached) = std::fs::read(&file)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Option<Entry>>(&b).ok())
-    {
-        return Ok(cached);
+    cached("lookups-3", word, || lookup_online(word))
+}
+
+/// The likeliest base form of a word without a page of its own.
+fn existing_base(agent: &ureq::Agent, word: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Reply {
+        query: Option<Pages>,
     }
-    let result = lookup_online(word)?;
-    if let Ok(json) = serde_json::to_vec(&result) {
-        let _ = std::fs::write(&file, json);
+    #[derive(Deserialize)]
+    struct Pages {
+        pages: Vec<Page>,
     }
-    Ok(result)
+    #[derive(Deserialize)]
+    struct Page {
+        title: String,
+        /// Only the ones asked for, so any means the page is Finnish.
+        #[serde(default)]
+        categories: Vec<serde_json::Value>,
+    }
+    let guesses = crate::forms::base_forms(word);
+    if guesses.is_empty() {
+        return Ok(None);
+    }
+    let titles: Vec<String> = guesses.iter().map(|g| encode(g)).collect();
+    let url = format!(
+        "{API}?action=query&format=json&formatversion=2&prop=categories&cllimit=max\
+         &clcategories=Category:Finnish_lemmas%7CCategory:Finnish_non-lemma_forms&titles={}",
+        titles.join("%7C")
+    );
+    let reply: Option<Reply> = get_json(agent, &url)?;
+    let pages = reply.and_then(|r| r.query).map_or(Vec::new(), |q| q.pages);
+    let exists = |guess: &String| {
+        pages
+            .iter()
+            .any(|p| p.title == *guess && !p.categories.is_empty())
+    };
+    Ok(guesses.into_iter().find(exists))
+}
+
+/// The source text of a Wiktionary page, or `None` if there is no such page.
+pub fn wikitext(title: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Reply {
+        parse: Option<Page>,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        wikitext: String,
+    }
+    let url = format!(
+        "{API}?action=parse&format=json&formatversion=2&prop=wikitext&redirects=1&page={}",
+        encode(title)
+    );
+    let reply: Option<Reply> = get_json(&agent(), &url)?;
+    Ok(reply.and_then(|r| r.parse).map(|p| p.wikitext))
 }
 
 fn lookup_online(word: &str) -> Result<Option<Entry>> {
@@ -333,11 +394,19 @@ fn lookup_online(word: &str) -> Result<Option<Entry>> {
         title = word.to_string();
         usages = finnish_usages(&agent, word)?;
     }
+    let mut forms = Vec::new();
     if usages.is_empty() {
-        return Ok(None);
+        let Some(base) = existing_base(&agent, &lower)? else {
+            return Ok(None);
+        };
+        usages = finnish_usages(&agent, &base)?;
+        if usages.is_empty() {
+            return Ok(None);
+        }
+        forms.push(format!("probably a form of {base}"));
+        title = base;
     }
 
-    let mut forms = Vec::new();
     let mut lemmas: Vec<String> = Vec::new();
     let mut senses = Vec::new();
     for usage in &usages {
@@ -414,6 +483,29 @@ mod tests {
             encode("hyvää päivää"),
             "hyv%C3%A4%C3%A4_p%C3%A4iv%C3%A4%C3%A4"
         );
+    }
+
+    /// Checks "form base" lines: `FORMS=file cargo test finds_bases -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn finds_bases() {
+        let text = std::fs::read_to_string(std::env::var("FORMS").expect("set FORMS")).unwrap();
+        let (mut right, mut wrong, mut none) = (0, 0, 0);
+        for (form, base) in text.lines().filter_map(|l| l.split_once(' ')) {
+            std::thread::sleep(Duration::from_secs(4));
+            match existing_base(&agent(), form).unwrap() {
+                Some(b) if base.split('|').any(|ok| ok == b) => right += 1,
+                Some(b) => {
+                    wrong += 1;
+                    println!("{form}: {b}, not {base}");
+                }
+                None => {
+                    none += 1;
+                    println!("{form}: nothing, not {base}");
+                }
+            }
+        }
+        println!("{right} right, {wrong} wrong, {none} not found");
     }
 
     /// Hits the network: `cargo test -- --ignored`

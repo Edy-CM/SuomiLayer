@@ -15,6 +15,15 @@ Learn Finnish from whatever is on your screen: Minecraft, a browser, any game.
    pronunciation, dictionary meanings and the translated example sentence on
    the back. Words that already have a card are marked green.
 
+**English → Suomi** is the tab for the other direction: type an English word
+(*home*) and you get the Finnish words for each of its meanings (*koti*,
+*kotimaa*, *kotiin*…). Click one for the same details, sound and Anki card.
+Type a whole sentence and you get it in Finnish, with its words to click. That
+uses the larger
+[OPUS-MT](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-fi) model
+(Helsinki-NLP, CC-BY 4.0), also offline: a 470 MB download on first use, 360 MB
+on disk afterwards. It is a machine translation, so it can be wrong.
+
 **Käännä · Translate** translates the whole text into English. You can also
 type a sentence into the search box. This runs offline with the
 [OPUS-MT](https://huggingface.co/Helsinki-NLP/opus-mt-fi-en) model
@@ -51,6 +60,7 @@ Add to `~/.config/niri/config.kdl`, inside `binds { … }`:
 Mod+Alt+S { spawn "finnish-overlay" "select"; }   // pick an area and read it
 Mod+Alt+F { spawn "finnish-overlay" "capture"; }  // read the same area again
 Mod+Alt+D { spawn "finnish-overlay" "toggle"; }   // show / hide the panel
+Mod+Alt+E { spawn "finnish-overlay" "english"; }  // type an English word
 ```
 
 The first command starts the overlay in the background. After that every
@@ -67,7 +77,7 @@ app underneath.
 ## Commands
 
 ```
-finnish-overlay [show|select|capture|screen|lookup WORD|translate [TEXT]|toggle|hide|quit]
+finnish-overlay [show|select|capture|screen|lookup WORD|english [TEXT]|translate [TEXT]|toggle|hide|quit]
 ```
 
 ## Settings

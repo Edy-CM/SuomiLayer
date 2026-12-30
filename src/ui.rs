@@ -4,14 +4,15 @@ use crate::anki::{self, Added, Known};
 use crate::audio::{self, Audio};
 use crate::capture;
 use crate::config::Config;
-use crate::dict::{self, Entry};
+use crate::dict::{self, Entry, Sense};
+use crate::english::{self, Meaning};
 use crate::selector;
 use crate::text::{self, Line};
 use crate::translate;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, EventControllerKey, FlowBox,
-    Label, Orientation, PolicyType, ScrolledWindow, SearchEntry, gdk, gio, glib,
+    Label, Orientation, PolicyType, ScrolledWindow, SearchEntry, ToggleButton, gdk, gio, glib,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -49,6 +50,13 @@ window.selector { background: black; }
 }
 .word:hover { background: rgba(143,180,255,0.25); }
 .word.selected { background: #4b6fd6; color: white; }
+.tab {
+  padding: 2px 10px; min-height: 0; font-size: 12px; border: none; box-shadow: none;
+  background: rgba(255,255,255,0.05); color: #a0a4b8;
+}
+.tab:checked { background: rgba(143,180,255,0.25); color: #e8e8ee; }
+.gloss { font-size: 12px; color: #a0a4b8; }
+.finnish { font-size: 19px; font-weight: 600; }
 .headword { font-size: 26px; font-weight: 700; }
 .forms { color: #c3b2ff; font-style: italic; }
 .ipa { font-family: serif; font-size: 15px; color: #a0a4b8; }
@@ -72,6 +80,14 @@ struct State {
     lookups: HashMap<String, Option<Entry>>,
     audio: HashMap<String, Audio>,
     word_buttons: Vec<(String, Button)>,
+    /// The same for the Finnish words offered in the English tab.
+    choice_buttons: Vec<(String, Button)>,
+    /// (Finnish, English) sentences translated in the English tab.
+    composed: Vec<(String, String)>,
+    /// English text being looked up, to ignore results that come too late.
+    query: Option<String>,
+    /// How the current word was chosen, if it came from the English tab.
+    chosen: Option<Chosen>,
     /// Words that already have an Anki card, as of the last check.
     known: Known,
     /// Saved top-left corner of the panel; None = default top-right.
@@ -83,11 +99,46 @@ struct State {
     last_box: Option<selector::Rect>,
 }
 
+/// The English word and meaning a Finnish word was picked for.
+#[derive(Clone)]
+struct Chosen {
+    english: String,
+    pos: String,
+    gloss: String,
+}
+
+impl Chosen {
+    /// Stands in for a Finnish word that has no Wiktionary page of its own.
+    fn entry(&self, finnish: &str) -> Entry {
+        Entry {
+            word: finnish.to_owned(),
+            lemma: finnish.to_owned(),
+            forms: Vec::new(),
+            senses: vec![Sense {
+                lemma: finnish.to_owned(),
+                pos: self.pos.clone(),
+                definitions: vec![format!("{} ({})", self.english, self.gloss)],
+                examples: Vec::new(),
+            }],
+            ipa: None,
+        }
+    }
+}
+
+/// Meanings listed before "Show all"; common words have dozens.
+const FIRST_MEANINGS: usize = 6;
+
 pub struct Overlay {
     config: Config,
     window: ApplicationWindow,
     status: Label,
     search: SearchEntry,
+    finnish_tab: ToggleButton,
+    english_tab: ToggleButton,
+    /// Text read from the screen: `source`, `translate` and `words`.
+    reading: GtkBox,
+    /// Finnish words for the English word, by meaning.
+    choices: GtkBox,
     source: Label,
     translate: Button,
     words: FlowBox,
@@ -147,6 +198,9 @@ fn make_overlay(window: &ApplicationWindow) {
 fn make_overlay(window: &ApplicationWindow) {
     window.set_default_size(900, 800);
 }
+
+const FINNISH_HINT: &str = "Type a word or sentence";
+const ENGLISH_HINT: &str = "Type an English word or sentence";
 
 const PANEL_WIDTH: i32 = 440;
 const DEFAULT_TOP: i32 = 40;
@@ -212,7 +266,7 @@ impl Overlay {
         handle.append(&grip);
         handle.append(&title);
         let search = SearchEntry::builder()
-            .placeholder_text("Type a word or sentence")
+            .placeholder_text(FINNISH_HINT)
             .hexpand(true)
             .build();
         let close = Button::with_label("✕");
@@ -221,6 +275,17 @@ impl Overlay {
         header.append(&handle);
         header.append(&search);
         header.append(&close);
+
+        let tabs = GtkBox::new(Orientation::Horizontal, 0);
+        tabs.add_css_class("linked");
+        let finnish_tab = ToggleButton::with_label("Suomi → English");
+        let english_tab = ToggleButton::with_label("English → Suomi");
+        english_tab.set_group(Some(&finnish_tab));
+        finnish_tab.set_active(true);
+        for tab in [&finnish_tab, &english_tab] {
+            tab.add_css_class("tab");
+            tabs.append(tab);
+        }
 
         let status = label("status");
         status.set_text("Select a screen area to read text from it.");
@@ -272,10 +337,17 @@ impl Overlay {
         detail.append(&actions);
 
         panel.append(&header);
+        let reading = GtkBox::new(Orientation::Vertical, 8);
+        reading.append(&source);
+        reading.append(&translate);
+        reading.append(&words);
+        let choices = GtkBox::new(Orientation::Vertical, 6);
+        choices.set_visible(false);
+
+        panel.append(&tabs);
         panel.append(&status);
-        panel.append(&source);
-        panel.append(&translate);
-        panel.append(&words);
+        panel.append(&reading);
+        panel.append(&choices);
         panel.append(&detail);
 
         let scroller = ScrolledWindow::builder()
@@ -293,6 +365,10 @@ impl Overlay {
             window,
             status,
             search,
+            finnish_tab,
+            english_tab,
+            reading,
+            choices,
             source,
             translate,
             words,
@@ -364,9 +440,16 @@ impl Overlay {
         overlay.search.connect_activate(move |entry| {
             let word = entry.text().trim().to_string();
             match weak.upgrade() {
+                Some(o) if o.english_tab.is_active() => o.english(&word),
                 Some(o) if word.contains(char::is_whitespace) => o.translate_text(&word),
                 Some(o) if !word.is_empty() => o.lookup(word, None),
                 _ => {}
+            }
+        });
+        let weak = Rc::downgrade(&overlay);
+        overlay.english_tab.connect_toggled(move |_| {
+            if let Some(o) = weak.upgrade() {
+                o.tab_changed();
             }
         });
         let weak = Rc::downgrade(&overlay);
@@ -479,6 +562,27 @@ impl Overlay {
 
     pub fn show(&self) {
         self.window.present();
+    }
+
+    /// Shows the panel ready for typing. An overlay gets the keyboard when it
+    /// appears, so if the panel is already open and the game has the
+    /// keyboard, it has to disappear for a moment.
+    fn show_with_keyboard(self: &Rc<Self>) {
+        let reopen = self.window.is_visible() && !self.window.is_active();
+        if reopen {
+            self.hide();
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            if reopen {
+                // Long enough for the compositor to notice.
+                glib::timeout_future(Duration::from_millis(60)).await;
+            }
+            this.show();
+            this.search.grab_focus();
+            // Typing replaces the previous word.
+            this.search.select_region(0, -1);
+        });
     }
 
     pub fn hide(&self) {
@@ -612,6 +716,7 @@ impl Overlay {
     }
 
     fn set_lines(self: &Rc<Self>, lines: Vec<Line>) {
+        self.finnish_tab.set_active(true);
         while let Some(child) = self.words.first_child() {
             self.words.remove(&child);
         }
@@ -681,6 +786,7 @@ impl Overlay {
 
     /// Translates the text on the panel into English.
     pub fn translate(self: &Rc<Self>) {
+        self.finnish_tab.set_active(true);
         self.show();
         let sentences =
             |state: &State| text::sentences(state.lines.iter().map(|l| l.text.as_str()));
@@ -752,10 +858,16 @@ impl Overlay {
 
     // ---- lookup -------------------------------------------------------------
 
+    /// Looks up a Finnish word, typed or clicked in the text `context`.
     pub fn lookup(self: &Rc<Self>, word: String, context: Option<String>) {
+        self.finnish_tab.set_active(true);
+        self.open_word(word, context, None);
+    }
+
+    fn open_word(self: &Rc<Self>, word: String, context: Option<String>, chosen: Option<Chosen>) {
         {
             let mut state = self.state.borrow_mut();
-            for (w, b) in &state.word_buttons {
+            for (w, b) in state.word_buttons.iter().chain(&state.choice_buttons) {
                 if *w == word {
                     b.add_css_class("selected");
                 } else {
@@ -764,6 +876,7 @@ impl Overlay {
             }
             state.word = Some(word.clone());
             state.context = context;
+            state.chosen = chosen;
             state.entry = None;
         }
         self.show();
@@ -796,20 +909,254 @@ impl Overlay {
         });
     }
 
+    // ---- English → Finnish --------------------------------------------------
+
+    /// Shows the part of the panel that belongs to the chosen tab.
+    fn tab_changed(&self) {
+        let english = self.english_tab.is_active();
+        self.reading.set_visible(!english);
+        self.choices.set_visible(english);
+        self.search.set_text("");
+        self.search
+            .set_placeholder_text(Some(if english { ENGLISH_HINT } else { FINNISH_HINT }));
+        self.search.grab_focus();
+        self.set_status(
+            if english {
+                "Type a word or a sentence in English to get it in Finnish."
+            } else {
+                ""
+            },
+            false,
+        );
+        // The open word belongs to the other tab.
+        self.detail.set_visible(false);
+        let mut state = self.state.borrow_mut();
+        state.word = None;
+        state.entry = None;
+        state.chosen = None;
+        state.query = None;
+        for (_, b) in state.word_buttons.iter().chain(&state.choice_buttons) {
+            b.remove_css_class("selected");
+        }
+        drop(state);
+        self.clear_choices();
+    }
+
+    fn clear_choices(&self) {
+        while let Some(child) = self.choices.first_child() {
+            self.choices.remove(&child);
+        }
+        let mut state = self.state.borrow_mut();
+        state.choice_buttons.clear();
+        state.composed.clear();
+    }
+
+    /// Opens the English tab and finds the Finnish words for `text`.
+    pub fn english(self: &Rc<Self>, text: &str) {
+        self.english_tab.set_active(true);
+        self.show_with_keyboard();
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.search.set_text(&text);
+        self.detail.set_visible(false);
+        self.clear_choices();
+        {
+            let mut state = self.state.borrow_mut();
+            state.word = None;
+            state.entry = None;
+            state.query = Some(text.clone());
+        }
+        if text::is_sentence(&text) {
+            self.compose(text);
+            return;
+        }
+        self.set_status(&format!("Haetaan “{text}”…"), false);
+
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let query = text.clone();
+            let result = background(move || english::translations(&query)).await;
+            if this.state.borrow().query.as_ref() != Some(&text) {
+                return;
+            }
+            match result {
+                Ok(meanings) if meanings.is_empty() && text.contains(char::is_whitespace) => {
+                    this.compose(text)
+                }
+                Ok(meanings) if meanings.is_empty() => this.set_status(
+                    &format!(
+                        "No Finnish found for “{text}”. Check the spelling or try a simpler word."
+                    ),
+                    true,
+                ),
+                Ok(meanings) => this.show_choices(&text, Rc::new(meanings), FIRST_MEANINGS),
+                Err(e) => this.set_status(&e, true),
+            }
+        });
+    }
+
+    /// Translates English sentences into Finnish and lists the words used.
+    fn compose(self: &Rc<Self>, text: String) {
+        self.set_status("Käännetään…", false);
+        let english = text::english_sentences(&text);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let input = english.clone();
+            let progress = this.download_progress("the Finnish translator (470 MB)");
+            let result = background(move || translate::to_finnish(&input, &progress)).await;
+            if this.state.borrow().query.as_ref() != Some(&text) {
+                return;
+            }
+            match result {
+                Ok(finnish) => {
+                    this.show_composed(finnish.into_iter().zip(english).collect());
+                }
+                Err(e) => this.set_status(&e, true),
+            }
+        });
+    }
+
+    fn show_composed(self: &Rc<Self>, pairs: Vec<(String, String)>) {
+        self.clear_choices();
+        for (finnish, _) in &pairs {
+            let sentence = label("finnish");
+            sentence.set_text(finnish);
+            sentence.set_selectable(true);
+            self.choices.append(&sentence);
+            let row = FlowBox::builder()
+                .selection_mode(gtk4::SelectionMode::None)
+                .max_children_per_line(30)
+                .row_spacing(4)
+                .column_spacing(4)
+                .build();
+            for word in finnish.split_whitespace().filter_map(text::clean_word) {
+                let button = Button::with_label(&word);
+                button.add_css_class("word");
+                let weak = Rc::downgrade(self);
+                let (w, context) = (word.clone(), finnish.clone());
+                button.connect_clicked(move |_| {
+                    if let Some(o) = weak.upgrade() {
+                        o.open_word(w.clone(), Some(context.clone()), None);
+                    }
+                });
+                row.insert(&button, -1);
+                self.state.borrow_mut().choice_buttons.push((word, button));
+            }
+            self.choices.append(&row);
+        }
+        self.state.borrow_mut().composed = pairs;
+        self.set_status("Machine translation. Click a word to look it up.", false);
+        self.refresh_known();
+    }
+
+    /// Lists the first `limit` meanings with their Finnish words.
+    fn show_choices(self: &Rc<Self>, english: &str, meanings: Rc<Vec<Meaning>>, limit: usize) {
+        self.clear_choices();
+        for index in 0..meanings.len().min(limit) {
+            self.add_choice(english, &meanings, index);
+        }
+        if meanings.len() > limit {
+            self.add_show_all(english, &meanings);
+        }
+        self.set_status("Pick the word for the meaning you want.", false);
+        self.refresh_known();
+    }
+
+    fn add_show_all(self: &Rc<Self>, english: &str, meanings: &Rc<Vec<Meaning>>) {
+        let button = Button::with_label(&format!("Show all {} meanings", meanings.len()));
+        button.add_css_class("action");
+        button.set_halign(Align::Start);
+        let weak = Rc::downgrade(self);
+        let (english, meanings) = (english.to_owned(), meanings.clone());
+        button.connect_clicked(move |_| {
+            if let Some(o) = weak.upgrade() {
+                o.detail.set_visible(false);
+                o.show_choices(&english, meanings.clone(), usize::MAX);
+            }
+        });
+        self.choices.append(&button);
+    }
+
+    /// Adds one meaning and its Finnish words to the list.
+    fn add_choice(self: &Rc<Self>, english: &str, meanings: &Rc<Vec<Meaning>>, index: usize) {
+        let meaning = &meanings[index];
+        let gloss = label("gloss");
+        gloss.set_text(&format!("{} · {}", meaning.pos, meaning.gloss));
+        self.choices.append(&gloss);
+        let row = FlowBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .max_children_per_line(30)
+            .row_spacing(4)
+            .column_spacing(4)
+            .build();
+        for translation in &meaning.words {
+            let finnish = &translation.finnish;
+            let button = if translation.note.is_empty() {
+                Button::with_label(finnish)
+            } else {
+                Button::with_label(&format!("{finnish} ({})", translation.note))
+            };
+            button.add_css_class("word");
+            let weak = Rc::downgrade(self);
+            let (english, meanings, word) = (english.to_owned(), meanings.clone(), finnish.clone());
+            button.connect_clicked(move |_| {
+                if let Some(o) = weak.upgrade() {
+                    o.choose(&english, &meanings, index, &word);
+                }
+            });
+            row.insert(&button, -1);
+            self.state
+                .borrow_mut()
+                .choice_buttons
+                .push((finnish.clone(), button));
+        }
+        self.choices.append(&row);
+    }
+
+    /// Opens a Finnish word. Only its meaning stays listed, so the details
+    /// fit on the panel.
+    fn choose(
+        self: &Rc<Self>,
+        english: &str,
+        meanings: &Rc<Vec<Meaning>>,
+        index: usize,
+        word: &str,
+    ) {
+        self.clear_choices();
+        self.add_choice(english, meanings, index);
+        if meanings.len() > 1 {
+            self.add_show_all(english, meanings);
+        }
+        let meaning = &meanings[index];
+        let chosen = Chosen {
+            english: english.to_owned(),
+            pos: meaning.pos.clone(),
+            gloss: meaning.gloss.clone(),
+        };
+        self.open_word(word.to_owned(), None, Some(chosen));
+    }
+
     fn show_entry(self: &Rc<Self>, word: &str, entry: Option<Entry>) {
         let esc = |s: &str| glib::markup_escape_text(s).to_string();
         self.detail.set_visible(true);
         self.play.set_sensitive(true);
 
-        let Some(e) = entry else {
+        let chosen = self.state.borrow().chosen.clone();
+        let Some(e) = entry.or_else(|| Some(chosen?.entry(word))) else {
             self.headword.set_text(word);
             self.forms.set_visible(false);
             self.ipa.set_visible(false);
-            self.meaning.set_text(
-                "Not in Wiktionary. If the word was misread, correct it in the search box above and press Enter.",
-            );
-            // Ready to be corrected.
-            self.search.set_text(word);
+            if self.english_tab.is_active() {
+                self.meaning.set_text("Not in Wiktionary.");
+            } else {
+                self.meaning.set_text(
+                    "Not in Wiktionary. If the word was misread, correct it in the search box above and press Enter.",
+                );
+                // Ready to be corrected.
+                self.search.set_text(word);
+            }
             self.anki.set_sensitive(false);
             self.anki.set_label("＋ Anki");
             self.set_status("No Finnish entry found.", true);
@@ -934,7 +1281,7 @@ impl Overlay {
     /// Marks known words on the panel and sets the Anki button to match.
     fn show_known(&self) {
         let state = self.state.borrow();
-        for (word, button) in &state.word_buttons {
+        for (word, button) in state.word_buttons.iter().chain(&state.choice_buttons) {
             let lower = word.to_lowercase();
             // Another form of a known word counts once it has been looked up.
             let lemma = state.lookups.get(word).and_then(|e| e.as_ref());
@@ -964,7 +1311,14 @@ impl Overlay {
         };
         let (finnish, known) = {
             let state = self.state.borrow();
+            let composed = state
+                .composed
+                .iter()
+                .find(|(fi, _)| Some(fi) == state.context.as_ref());
             let finnish = state.context.as_deref().map(|line| {
+                if composed.is_some() {
+                    return line.to_owned();
+                }
                 // The whole sentence, which may span several screen lines.
                 text::sentences(state.lines.iter().map(|l| l.text.as_str()))
                     .into_iter()
@@ -975,6 +1329,7 @@ impl Overlay {
             let known = state
                 .translations
                 .iter()
+                .chain(composed)
                 .find(|(fi, _)| Some(fi) == finnish.as_ref())
                 .map(|(_, en)| en.clone());
             (finnish, known)
@@ -995,6 +1350,7 @@ impl Overlay {
                     english: en.clone(),
                 }),
         };
+        let typed = self.state.borrow().chosen.clone().map(|c| c.english);
         let this = self.clone();
         glib::spawn_future_local(async move {
             this.adding.set(true);
@@ -1002,17 +1358,28 @@ impl Overlay {
             this.set_status("Lisätään Ankiin…", false);
             let audio = this.current_audio().await.ok();
 
-            let mut input = vec![entry.word.clone()];
+            // The user's own English word needs no translating.
+            let mut input = Vec::new();
+            if typed.is_none() {
+                input.push(entry.word.clone());
+            }
             if let Some(e) = example.as_ref().filter(|e| e.english.is_none()) {
                 input.push(e.finnish.clone());
             }
             // A card without a machine translation is still worth having.
             let mut machine = None;
             let mut problem = None;
-            match this.run_translator(input).await {
+            let translated = if input.is_empty() {
+                Ok(Vec::new())
+            } else {
+                this.run_translator(input).await
+            };
+            match translated {
                 Ok(english) => {
                     let mut english = english.into_iter();
-                    machine = english.next();
+                    if typed.is_none() {
+                        machine = english.next();
+                    }
                     if let (Some(e), Some(text)) = (example.as_mut(), english.next()) {
                         e.english = Some(text);
                     }
@@ -1027,6 +1394,7 @@ impl Overlay {
                     &config,
                     &added,
                     example.as_ref(),
+                    typed.as_deref(),
                     machine.as_deref(),
                     audio.as_ref(),
                 )

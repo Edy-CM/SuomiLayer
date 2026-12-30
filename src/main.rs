@@ -9,6 +9,9 @@ mod audio;
 mod capture;
 mod config;
 mod dict;
+mod english;
+mod forms;
+mod marian;
 mod models;
 mod selector;
 mod text;
@@ -35,6 +38,7 @@ COMMANDS:
     capture         Read the last selected area again (whole screen if none)
     screen          Read the whole focused screen
     lookup WORD     Look up a word
+    english [TEXT]  Put an English word or sentence into Finnish
     translate [TEXT]
                     Translate TEXT, or the text read last, into English
     toggle          Show or hide the panel
@@ -44,14 +48,16 @@ COMMANDS:
 Bind `select` and `capture` to keys in your compositor, e.g. for niri:
     Mod+Alt+S { spawn \"finnish-overlay\" \"select\"; }
     Mod+Alt+F { spawn \"finnish-overlay\" \"capture\"; }
+    Mod+Alt+E { spawn \"finnish-overlay\" \"english\"; }
 ";
 
-const COMMANDS: [&str; 9] = [
+const COMMANDS: [&str; 10] = [
     "show",
     "select",
     "capture",
     "screen",
     "lookup",
+    "english",
     "translate",
     "toggle",
     "hide",
@@ -109,6 +115,7 @@ fn main() -> glib::ExitCode {
             Some("capture") => o.capture(false),
             Some("screen") => o.capture(true),
             Some("lookup") => o.lookup(args[1..].join(" "), None),
+            Some("english") => o.english(&args[1..].join(" ")),
             Some("translate") if args.len() > 1 => o.translate_text(&args[1..].join(" ")),
             Some("translate") => o.translate(),
             Some("toggle") => o.toggle(),

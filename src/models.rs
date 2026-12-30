@@ -10,6 +10,14 @@ pub type Result<T> = std::result::Result<T, String>;
 /// (path at the source, local name, size, SHA-256)
 pub type ModelFile = (&'static str, &'static str, u64, &'static str);
 
+/// The data folder for one model.
+pub fn folder(name: &str) -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(crate::config::cache_dir)
+        .join("finnish-overlay")
+        .join(name)
+}
+
 /// Makes sure the files exist in the data folder `name`, downloading missing
 /// ones from `source` and reporting percent done. Returns the folder.
 pub fn fetch(
@@ -18,10 +26,7 @@ pub fn fetch(
     files: &[ModelFile],
     progress: &dyn Fn(u64),
 ) -> Result<PathBuf> {
-    let dir = dirs::data_dir()
-        .unwrap_or_else(crate::config::cache_dir)
-        .join("finnish-overlay")
-        .join(name);
+    let dir = folder(name);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))

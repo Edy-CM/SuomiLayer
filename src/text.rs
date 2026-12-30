@@ -53,6 +53,63 @@ pub fn to_lines(tokens: Vec<Vec<(String, f32)>>) -> Vec<Line> {
         .collect()
 }
 
+/// Splits typed English into tidy sentences. Unlike text on the screen, the
+/// next one may start in lower case.
+pub fn english_sentences(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words
+        .split_inclusive(|w| w.ends_with(['.', '!', '?', '…']))
+        .map(|sentence| tidy_english(&sentence.join(" ")))
+        .collect()
+}
+
+/// Tidies a quickly typed English sentence, because the translator learned
+/// from proper text: "where is my dog" → "Where is my dog?"
+fn tidy_english(sentence: &str) -> String {
+    const QUESTIONS: [&str; 32] = [
+        "who", "whose", "what", "whats", "what's", "when", "where", "wheres", "where's", "which",
+        "why", "how", "hows", "how's", "is", "are", "am", "was", "were", "do", "does", "did",
+        "can", "could", "will", "would", "should", "have", "has", "may", "who's", "whos",
+    ];
+    let mut words: Vec<String> = sentence
+        .split_whitespace()
+        .map(|w| match w {
+            "i" => "I".into(),
+            "im" => "I'm".into(),
+            "i'm" | "i'll" | "i've" | "i'd" => w.replacen('i', "I", 1),
+            "dont" => "don't".into(),
+            "cant" => "can't".into(),
+            "lets" => "let's".into(),
+            "whats" => "what's".into(),
+            "wheres" => "where's".into(),
+            _ => w.to_owned(),
+        })
+        .collect();
+    // One or two words are a term such as "crafting table", not a sentence.
+    if words.len() < 3 {
+        return words.join(" ");
+    }
+    let question = QUESTIONS.contains(&words[0].to_lowercase().as_str());
+    if let Some(first) = words[0].chars().next() {
+        words[0] = first
+            .to_uppercase()
+            .chain(words[0].chars().skip(1))
+            .collect();
+    }
+    let mut out = words.join(" ");
+    if out.ends_with(char::is_alphanumeric) {
+        out.push(if question { '?' } else { '.' });
+    }
+    out
+}
+
+/// Whether typed English should go straight to the translator. Shorter text
+/// may be a phrase the dictionary knows, such as "thank you".
+pub fn is_sentence(text: &str) -> bool {
+    let words = text.split_whitespace().count();
+    words > 3 || (words > 1 && text.trim_end().ends_with(['.', '!', '?']))
+}
+
 /// Groups screen lines into sentences for translation. A line that stops
 /// mid-sentence is joined with the next one if that continues in lower case;
 /// separate lines (buttons, list items) stay separate.
@@ -99,6 +156,20 @@ pub fn sentences<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tidies_typed_english() {
+        assert_eq!(tidy_english("where is my dog"), "Where is my dog?");
+        assert_eq!(tidy_english("i  think im lost"), "I think I'm lost.");
+        assert_eq!(tidy_english("Follow me now!"), "Follow me now!");
+        assert_eq!(tidy_english("crafting table"), "crafting table");
+        assert_eq!(
+            english_sentences("who ate my food? i need wood"),
+            ["Who ate my food?", "I need wood."]
+        );
+        assert!(is_sentence("Follow me.") && is_sentence("i want to sleep"));
+        assert!(!is_sentence("how are you") && !is_sentence("home"));
+    }
 
     #[test]
     fn cleans_punctuation_and_keeps_finnish_letters() {

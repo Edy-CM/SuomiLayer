@@ -276,10 +276,19 @@ pub struct Example {
     pub english: Option<String>,
 }
 
-/// The short English translation at the top of the card. `machine` is the
+/// The short English translation at the top of the card. `typed` is the
+/// English word the user started from, if any. `machine` is the
 /// translator's result for the word alone, which knows inflected forms but
 /// not the subject, so a dictionary meaning found in the sentence wins.
-fn word_translation(entry: &Entry, example: Option<&Example>, machine: Option<&str>) -> String {
+fn word_translation(
+    entry: &Entry,
+    example: Option<&Example>,
+    typed: Option<&str>,
+    machine: Option<&str>,
+) -> String {
+    if let Some(typed) = typed {
+        return typed.to_owned();
+    }
     let definitions = || {
         entry
             .senses
@@ -354,6 +363,7 @@ pub fn add_card(
     config: &Config,
     entry: &Entry,
     example: Option<&Example>,
+    typed: Option<&str>,
     machine: Option<&str>,
     audio: Option<&Audio>,
 ) -> Result<Added> {
@@ -369,7 +379,7 @@ pub fn add_card(
             "Grammar": escape(&entry.forms.join("; ")),
             "IPA": escape(entry.ipa.as_deref().unwrap_or("")),
             "Context": example.map(|e| context_html(&e.finnish, &entry.word)).unwrap_or_default(),
-            "Translation": escape(&word_translation(entry, example, machine)),
+            "Translation": escape(&word_translation(entry, example, typed, machine)),
             "ContextTranslation": escape(example.and_then(|e| e.english.as_deref()).unwrap_or("")),
         },
         "options": { "allowDuplicate": false, "duplicateScope": "deck" },
@@ -416,7 +426,14 @@ mod tests {
                 finnish: "Olet talossa.".into(),
                 english: Some("You're in the house.".into()),
             };
-            add_card(&config, &entry, Some(&example), Some("House"), Some(&audio))
+            add_card(
+                &config,
+                &entry,
+                Some(&example),
+                None,
+                Some("House"),
+                Some(&audio),
+            )
         };
         assert!(!known_words(&config).unwrap().lemmas.contains("talo"));
         assert_eq!(add(), Ok(Added::New));
