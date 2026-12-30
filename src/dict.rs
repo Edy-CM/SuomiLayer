@@ -324,11 +324,40 @@ pub fn cached<T: Serialize + for<'de> Deserialize<'de>>(
 /// no Finnish entry for it. Results are kept on disk, so repeated words
 /// don't touch the network.
 pub fn lookup(word: &str) -> Result<Option<Entry>> {
-    cached("lookups-3", word, || lookup_online(word))
+    cached("lookups-4", word, || lookup_online(word))
 }
 
-/// The likeliest base form of a word without a page of its own.
-fn existing_base(agent: &ureq::Agent, word: &str) -> Result<Option<String>> {
+/// The likeliest base form of a word without a page of its own, and what to
+/// tell the user about it. For a compound word whose own base form has no
+/// page either, it is the last part: "päävalikkoon" → "valikko".
+fn guess_base(agent: &ureq::Agent, word: &str) -> Result<Option<(String, String)>> {
+    if let Some(base) = existing_page(agent, crate::forms::base_forms(word))? {
+        return Ok(Some((base.clone(), format!("probably a form of {base}"))));
+    }
+    let mut tails = Vec::new();
+    for (head, guesses) in crate::forms::compound_tails(word) {
+        // The tail as it is and its likeliest base forms.
+        for guess in guesses.into_iter().take(6) {
+            tails.push((head.clone(), guess));
+        }
+    }
+    tails.truncate(MOST_TITLES);
+    let guesses = tails.iter().map(|(_, g)| g.clone()).collect();
+    Ok(existing_page(agent, guesses)?.map(|tail| {
+        let head = tails
+            .iter()
+            .find(|(_, g)| *g == tail)
+            .map_or("", |(h, _)| h);
+        let note = format!("compound word: {head}- + {tail} (“{word}”)");
+        (tail, note)
+    }))
+}
+
+/// Wiktionary answers about this many titles at once.
+const MOST_TITLES: usize = 50;
+
+/// The first of `guesses` that is a Finnish page on Wiktionary.
+fn existing_page(agent: &ureq::Agent, guesses: Vec<String>) -> Result<Option<String>> {
     #[derive(Deserialize)]
     struct Reply {
         query: Option<Pages>,
@@ -344,7 +373,7 @@ fn existing_base(agent: &ureq::Agent, word: &str) -> Result<Option<String>> {
         #[serde(default)]
         categories: Vec<serde_json::Value>,
     }
-    let guesses = crate::forms::base_forms(word);
+    let guesses: Vec<String> = guesses.into_iter().take(MOST_TITLES).collect();
     if guesses.is_empty() {
         return Ok(None);
     }
@@ -396,14 +425,14 @@ fn lookup_online(word: &str) -> Result<Option<Entry>> {
     }
     let mut forms = Vec::new();
     if usages.is_empty() {
-        let Some(base) = existing_base(&agent, &lower)? else {
+        let Some((base, note)) = guess_base(&agent, &lower)? else {
             return Ok(None);
         };
         usages = finnish_usages(&agent, &base)?;
         if usages.is_empty() {
             return Ok(None);
         }
-        forms.push(format!("probably a form of {base}"));
+        forms.push(note);
         title = base;
     }
 
@@ -493,7 +522,7 @@ mod tests {
         let (mut right, mut wrong, mut none) = (0, 0, 0);
         for (form, base) in text.lines().filter_map(|l| l.split_once(' ')) {
             std::thread::sleep(Duration::from_secs(4));
-            match existing_base(&agent(), form).unwrap() {
+            match existing_page(&agent(), crate::forms::base_forms(form)).unwrap() {
                 Some(b) if base.split('|').any(|ok| ok == b) => right += 1,
                 Some(b) => {
                     wrong += 1;
@@ -521,6 +550,30 @@ mod tests {
                 .any(|s| s.definitions.iter().any(|d| d.contains("house")))
         );
         assert_eq!(e.ipa.as_deref(), Some("/ˈtɑlo/"));
+    }
+
+    /// Looks up every word of the lines in `TEXT` (a file), as the panel does:
+    /// `TEXT=file cargo test finds_sentence_words -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn finds_sentence_words() {
+        let text = std::fs::read_to_string(std::env::var("TEXT").expect("set TEXT")).unwrap();
+        let (mut found, mut missing) = (0, Vec::new());
+        for word in text.split_whitespace().filter_map(crate::text::clean_word) {
+            std::thread::sleep(Duration::from_millis(700));
+            match lookup(&word) {
+                Ok(Some(e)) => {
+                    found += 1;
+                    println!("ok       {word} -> {}", e.lemma);
+                }
+                Ok(None) => {
+                    println!("MISSING  {word}");
+                    missing.push(word);
+                }
+                Err(e) => println!("ERROR    {word}: {e}"),
+            }
+        }
+        println!("{found} found, {} missing: {missing:?}", missing.len());
     }
 
     /// Prints lookups for a few tricky words: `cargo test show_samples -- --ignored --nocapture`

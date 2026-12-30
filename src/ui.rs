@@ -887,6 +887,8 @@ impl Overlay {
             return;
         }
 
+        // The last word's details must not stay under this one.
+        self.detail.set_visible(false);
         self.set_status(&format!("Haetaan “{word}”…"), false);
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -904,7 +906,7 @@ impl Overlay {
                         .insert(word.clone(), entry.clone());
                     this.show_entry(&word, entry);
                 }
-                Err(e) => this.set_status(&e, true),
+                Err(e) => this.set_status(&format!("{e}. Click the word again to retry."), true),
             }
         });
     }

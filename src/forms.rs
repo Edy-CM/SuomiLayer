@@ -84,6 +84,25 @@ const CASES: [&str; 19] = [
     "ta", "tä", "seen", "n", "t",
 ];
 
+/// The last part of a compound word that may have a page of its own, with
+/// the first part kept in front: "päävalikkoon" → ("pää", ["valikkoon",
+/// "valikko"…]). The longest tails come first.
+pub fn compound_tails(word: &str) -> Vec<(String, Vec<String>)> {
+    let word = word.to_lowercase();
+    let starts: Vec<usize> = word.char_indices().map(|(i, _)| i).collect();
+    let mut out = Vec::new();
+    // Both parts need a few letters and a vowel.
+    for &at in starts.iter().skip(3).take(starts.len().saturating_sub(6)) {
+        let (head, tail) = word.split_at(at);
+        if head.contains(is_vowel) && tail.contains(is_vowel) {
+            let mut tails = base_forms(tail);
+            tails.insert(0, tail.to_owned());
+            out.push((head.to_owned(), tails));
+        }
+    }
+    out
+}
+
 /// Nouns and adjectives.
 fn undo_case(word: &str, found: &mut Guesses) {
     // taloon → talo, maahan → maa
@@ -124,6 +143,7 @@ fn from_singular(stem: &str, found: &mut Guesses) {
         ("yde", "ys"),
         ("de", "si"),
         ("ime", "in"),
+        ("is", "inen"),
     ] {
         if let Some(start) = stem.strip_suffix(ending) {
             for start in strong(&format!("{start}{base}"), base.len()) {
@@ -280,10 +300,17 @@ mod tests {
             ("tarvitsisin", "tarvita"),
             ("kankaat", "kangas"),
             ("sateessa", "sade"),
+            ("kyläläistä", "kyläläinen"),
         ] {
             let guesses = base_forms(form);
             assert!(guesses.iter().any(|g| g == base), "{form}: {guesses:?}");
         }
         assert!(base_forms("on").is_empty());
+        let tails = compound_tails("päävalikkoon");
+        assert!(
+            tails
+                .iter()
+                .any(|(head, t)| head == "pää" && t.iter().any(|g| g == "valikko"))
+        );
     }
 }
